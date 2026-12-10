@@ -61,7 +61,7 @@ func (e *apiError) Error() string {
 
 var corsHeaders = map[string]string{
 	"Access-Control-Allow-Headers":  "Accept, Authorization, Content-Type, Origin",
-	"Access-Control-Allow-Methods":  "GET, POST, DELETE, OPTIONS",
+	"Access-Control-Allow-Methods":  "GET, POST, PUT, DELETE, OPTIONS",
 	"Access-Control-Allow-Origin":   "*",
 	"Access-Control-Expose-Headers": "Date",
 	"Cache-Control":                 "no-cache, no-store, must-revalidate",
@@ -120,6 +120,7 @@ func (api *API) Register(r *route.Router) {
 
 	r.Get("/status", wrap("api/v1/status", api.status))
 	r.Get("/metrics", wrap("api/v1/metrics", api.metrics))
+	api.registerRetentionRoutes(r, wrap)
 }
 
 type metrics struct {
@@ -132,10 +133,16 @@ type metrics struct {
 func (api *API) metrics(w http.ResponseWriter, _ *http.Request) {
 	familyMaps := api.MetricStore.GetMetricFamiliesMap()
 	res := []any{}
-	for _, v := range familyMaps {
+	retentionManager, _ := api.MetricStore.(retentionManager)
+	for key, v := range familyMaps {
 		metricResponse := map[string]any{}
 		metricResponse["labels"] = v.Labels
 		metricResponse["last_push_successful"] = v.LastPushSuccess()
+		if retentionManager != nil {
+			metricResponse["retention"] = newRetentionInfoJSON(
+				retentionManager.RetentionInfoForGroup(key, v),
+			)
+		}
 		for name, metricValues := range v.Metrics {
 			metricFamily := metricValues.GetMetricFamily()
 			uniqueMetrics := metrics{
@@ -197,6 +204,8 @@ func (api *API) respondError(w http.ResponseWriter, apiErr apiError, data any) {
 		w.WriteHeader(http.StatusBadRequest)
 	case errorInternal:
 		w.WriteHeader(http.StatusInternalServerError)
+	case errorNotFound:
+		w.WriteHeader(http.StatusNotFound)
 	default:
 		panic(fmt.Sprintf("unknown error type %q", apiErr.Error()))
 	}

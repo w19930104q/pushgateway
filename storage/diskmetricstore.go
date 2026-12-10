@@ -15,9 +15,11 @@
 package storage
 
 import (
+	"context"
 	"encoding/gob"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"os"
@@ -31,7 +33,6 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/common/promslog"
-	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -55,6 +56,17 @@ type DiskMetricStore struct {
 	persistenceFile string
 	predefinedHelp  map[string]string
 	logger          *slog.Logger
+
+	retentionPolicies       map[string]RetentionPolicy
+	defaultRetention        time.Duration
+	retentionSweepInterval  time.Duration
+	retentionSweeperEnabled bool
+	persistChanged          chan struct{}
+	persistFileMu           sync.Mutex
+	retentionCancel         context.CancelFunc
+	retentionWg             sync.WaitGroup
+	shutdownOnce            sync.Once
+	shutdownErr             error
 }
 
 type mfStat struct {
@@ -80,16 +92,27 @@ func NewDiskMetricStore(
 	persistenceInterval time.Duration,
 	gatherPredefinedHelpFrom prometheus.Gatherer,
 	logger *slog.Logger,
+	options ...DiskMetricStoreOption,
 ) *DiskMetricStore {
 	// TODO: Do that outside of the constructor to allow the HTTP server to
 	//  serve /-/healthy and /-/ready earlier.
 	dms := &DiskMetricStore{
-		writeQueue:      make(chan WriteRequest, writeQueueCapacity),
-		drain:           make(chan struct{}),
-		done:            make(chan error),
-		metricGroups:    GroupingKeyToMetricGroup{},
-		persistenceFile: persistenceFile,
-		logger:          logger,
+		writeQueue:              make(chan WriteRequest, writeQueueCapacity),
+		drain:                   make(chan struct{}),
+		done:                    make(chan error),
+		metricGroups:            GroupingKeyToMetricGroup{},
+		retentionPolicies:       map[string]RetentionPolicy{},
+		retentionSweepInterval:  time.Second,
+		retentionSweeperEnabled: true,
+		persistChanged:          make(chan struct{}, 1),
+		persistenceFile:         persistenceFile,
+		logger:                  logger,
+	}
+	for _, option := range options {
+		option(dms)
+	}
+	if dms.retentionSweepInterval <= 0 {
+		dms.retentionSweepInterval = time.Second
 	}
 	if err := dms.restore(); err != nil {
 		logger.Error("could not load persisted metrics", "err", err)
@@ -98,6 +121,13 @@ func NewDiskMetricStore(
 		dms.predefinedHelp = helpStrings
 	} else {
 		logger.Error("could not gather metrics for predefined help strings", "err", err)
+	}
+
+	retentionCtx, cancelRetention := context.WithCancel(context.Background())
+	dms.retentionCancel = cancelRetention
+	if dms.retentionSweeperEnabled {
+		dms.retentionWg.Add(1)
+		go dms.runRetentionSweeper(retentionCtx)
 	}
 
 	go dms.loop(persistenceInterval)
@@ -111,8 +141,23 @@ func (dms *DiskMetricStore) SubmitWriteRequest(req WriteRequest) {
 
 // Shutdown implements the MetricStore interface.
 func (dms *DiskMetricStore) Shutdown() error {
-	close(dms.drain)
-	return <-dms.done
+	dms.shutdownOnce.Do(func() {
+		close(dms.drain)
+		err := <-dms.done
+
+		// Stop expiration after the write loop has drained. Waiting for the
+		// sweeper prevents a deletion from racing with the final persistence.
+		if dms.retentionCancel != nil {
+			dms.retentionCancel()
+		}
+		dms.retentionWg.Wait()
+
+		if persistErr := dms.persist(); persistErr != nil && err == nil {
+			err = persistErr
+		}
+		dms.shutdownErr = err
+	})
+	return dms.shutdownErr
 }
 
 // Healthy implements the MetricStore interface.
@@ -195,7 +240,11 @@ func (dms *DiskMetricStore) GetMetricFamiliesMap() GroupingKeyToMetricGroup {
 	groupsCopy := make(GroupingKeyToMetricGroup, len(dms.metricGroups))
 	for k, g := range dms.metricGroups {
 		metricsCopy := make(NameToTimestampedMetricFamilyMap, len(g.Metrics))
-		groupsCopy[k] = MetricGroup{Labels: g.Labels, Metrics: metricsCopy}
+		groupsCopy[k] = MetricGroup{
+			Labels:   g.Labels,
+			Metrics:  metricsCopy,
+			LastPush: g.LastPush,
+		}
 		maps.Copy(metricsCopy, g.Metrics)
 	}
 	return groupsCopy
@@ -239,6 +288,9 @@ func (dms *DiskMetricStore) loop(persistenceInterval time.Duration) {
 				close(wr.Done)
 			}
 			checkPersist()
+		case <-dms.persistChanged:
+			lastWrite = time.Now()
+			checkPersist()
 		case lastPersist = <-persistDone:
 			persistScheduled = false
 			checkPersist() // In case something has been written in the meantime.
@@ -281,8 +333,9 @@ func (dms *DiskMetricStore) processWriteRequest(wr WriteRequest) {
 	group, ok := dms.metricGroups[key]
 	if !ok {
 		group = MetricGroup{
-			Labels:  wr.Labels,
-			Metrics: NameToTimestampedMetricFamilyMap{},
+			Labels:   wr.Labels,
+			Metrics:  NameToTimestampedMetricFamilyMap{},
+			LastPush: wr.Timestamp,
 		}
 		dms.metricGroups[key] = group
 	} else if wr.Replace {
@@ -294,6 +347,7 @@ func (dms *DiskMetricStore) processWriteRequest(wr WriteRequest) {
 			}
 		}
 	}
+	group.LastPush = wr.Timestamp
 	wr.MetricFamilies[pushMetricName] = newPushTimestampGauge(wr.Labels, wr.Timestamp)
 	// Only add a zero push-failed metric if none is there yet, so that a
 	// previously added fail timestamp is retained.
@@ -401,6 +455,8 @@ func (dms *DiskMetricStore) persist() error {
 	if dms.persistenceFile == "" {
 		return nil
 	}
+	dms.persistFileMu.Lock()
+	defer dms.persistFileMu.Unlock()
 	f, err := os.CreateTemp(
 		path.Dir(dms.persistenceFile),
 		path.Base(dms.persistenceFile)+".in_progress.",
@@ -412,7 +468,12 @@ func (dms *DiskMetricStore) persist() error {
 	e := gob.NewEncoder(f)
 
 	dms.lock.RLock()
-	err = e.Encode(dms.metricGroups)
+	state := persistedStoreState{
+		FormatVersion:     persistenceFormatVersion,
+		MetricGroups:      dms.metricGroups,
+		RetentionPolicies: dms.retentionPolicies,
+	}
+	err = e.Encode(state)
 	dms.lock.RUnlock()
 	if err != nil {
 		f.Close()
@@ -439,9 +500,28 @@ func (dms *DiskMetricStore) restore() error {
 	}
 	defer f.Close()
 	d := gob.NewDecoder(f)
-	if err := d.Decode(&dms.metricGroups); err != nil {
+
+	var state persistedStoreState
+	if err := d.Decode(&state); err == nil {
+		if state.MetricGroups != nil {
+			dms.metricGroups = state.MetricGroups
+		}
+		if state.RetentionPolicies != nil {
+			dms.retentionPolicies = state.RetentionPolicies
+		}
+		dms.migrateGroupLastPush()
+		return nil
+	}
+
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
+	var metricGroups GroupingKeyToMetricGroup
+	if err := gob.NewDecoder(f).Decode(&metricGroups); err != nil {
+		return err
+	}
+	dms.metricGroups = metricGroups
+	dms.migrateGroupLastPush()
 	return nil
 }
 
@@ -568,7 +648,7 @@ metric:
 		}
 		if !hasInstanceLabel {
 			m.Label = append(m.Label, &dto.LabelPair{
-				Name:  proto.String(string(model.InstanceLabel)),
+				Name:  new(string(model.InstanceLabel)),
 				Value: new(""),
 			})
 		}

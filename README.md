@@ -44,6 +44,12 @@ because almost all proposed use cases turned out to be anti-patterns we
 strongly discourage. You can follow a more recent discussion on the
 [prometheus-developers mailing list](https://groups.google.com/forum/#!topic/prometheus-developers/9IyUxRvhY7w).
 
+This build includes an optional, explicitly configured per-group retention
+mechanism. It is disabled by default and preserves the historical behavior of
+retaining pushed groups until they are deleted or the storage is wiped. See
+[Group retention and expiration](#group-retention-and-expiration) for the
+configuration and API.
+
 ## Run it
 
 Download binary releases for your platform from the
@@ -432,6 +438,93 @@ guaranteed that the `DELETE` will be processed first (and vice versa).
 Deleting a grouping key without metrics is a no-op and will not result
 in an error.
 
+### Group retention and expiration
+
+By default, Pushgateway keeps every pushed group indefinitely. Set
+`--retention.default` to a Go duration to give every group a store-wide
+retention period measured from its latest push activity:
+
+```bash
+pushgateway \
+  --persistence.file=/var/lib/pushgateway/metrics.gob \
+  --retention.default=10m \
+  --retention.check-interval=1s
+```
+
+A duration such as `3s`, `10m`, or `720h` is accepted. The default value `0s`
+disables store-wide expiration. `--retention.check-interval` controls how
+often the background sweep examines deadlines; expiration runs outside the
+push request path and only scans grouping keys, not every pushed metric
+family.
+
+A retention policy can override the global default for one grouping key. The
+label-path form mirrors the push and delete routes:
+
+```bash
+# Expire this group three seconds after its latest push.
+curl -X PUT \
+  'http://pushgateway.example.org:9091/api/v1/retention/job/short-job/instance/one?retention=3s'
+
+# Keep another group for 30 days even if --retention.default is short.
+curl -X PUT \
+  'http://pushgateway.example.org:9091/api/v1/retention/job/important-job?retention=720h'
+
+# Explicitly keep a group forever, overriding a positive global default.
+curl -X PUT \
+  'http://pushgateway.example.org:9091/api/v1/retention/job/permanent-job' \
+  -H 'Content-Type: application/json' \
+  -d '{"forever":true}'
+```
+
+The same setting can be submitted as JSON to the collection endpoint.
+Duration strings use Go syntax; a bare number is interpreted as seconds. The
+fields `retention`, `ttl`, `retention_seconds`, and `retention_nanoseconds`
+are accepted:
+
+```bash
+curl -X PUT http://pushgateway.example.org:9091/api/v1/retention \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "labels": {"job": "batch-job", "instance": "daily"},
+    "retention": "24h"
+  }'
+```
+
+Inspect all policies or one policy with:
+
+```bash
+curl http://pushgateway.example.org:9091/api/v1/retention
+curl http://pushgateway.example.org:9091/api/v1/retention/job/short-job/instance/one
+```
+
+Remove only the per-group override; the group then uses
+`--retention.default`:
+
+```bash
+curl -X DELETE \
+  http://pushgateway.example.org:9091/api/v1/retention/job/short-job/instance/one
+```
+
+A retention policy is configuration for the grouping key and is not removed
+when the metric group expires, when a `DELETE` removes its metrics, or when the
+group is absent during a restart. Pushing metrics again with the same grouping
+labels recreates the group and immediately applies the saved policy. Policies
+and metric groups are stored together in the file configured by
+`--persistence.file`; restarting the process restores both.
+
+A pusher can also declare the retention while pushing:
+
+```bash
+echo 'some_metric 1' | curl --data-binary @- \
+  'http://pushgateway.example.org:9091/metrics/job/some_job?retention=10s'
+```
+
+The storage test `TestCodexExpireGroups100kWithinOneSecond` constructs 100,000
+groups with overdue deadlines and asserts that the complete scan and deletion
+finishes within one second. The push path only enqueues the write request; the
+sweeper performs expiration asynchronously and scans group state without
+decoding metric payloads.
+
 ### Request compression
 
 The body of a POST or PUT request may be gzip- or snappy-compressed. Add a
@@ -480,6 +573,7 @@ The query API allows accessing pushed metrics and build and runtime information.
 | :-------: |:-------------:| :-----:| :----- |
 | GET     | v1 | status |  Returns build information, command line flags, and the start time in JSON format. |
 | GET     | v1 | metrics |  Returns the pushed metric families in JSON format. |
+| GET/PUT/POST/DELETE | v1 | retention |  Lists or manages durable per-group retention policies. See [Group retention and expiration](#group-retention-and-expiration). |
 
 
 * For example :

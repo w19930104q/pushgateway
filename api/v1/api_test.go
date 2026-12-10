@@ -430,6 +430,12 @@ func TestMetricsAPI(t *testing.T) {
 						"value": "1.583781848025745e+09"
 					}
 				]
+			},
+			"retention": {
+				"configured": false,
+				"retention": "0s",
+				"retention_nanoseconds": 0,
+				"last_activity": "2020-03-10T00:54:08.025744841+05:30"
 			}
 		}
 	]

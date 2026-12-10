@@ -84,6 +84,9 @@ func Push(
 			return
 		}
 		labels["job"] = job
+		if !applyPushRetention(w, r, ms, labels, logger) {
+			return
+		}
 
 		var metricFamilies map[string]*dto.MetricFamily
 		ctMediatype, ctParams, ctErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
@@ -177,6 +180,12 @@ func decodeBase64(s string) (string, error) {
 	return string(b), err
 }
 
+// DecodeBase64 decodes a base64 URL-safe label or job value used by the
+// @base64 route variants.
+func DecodeBase64(s string) (string, error) {
+	return decodeBase64(s)
+}
+
 // splitLabels splits a labels string into a label map mapping names to values.
 func splitLabels(labels string) (map[string]string, error) {
 	result := map[string]string{}
@@ -207,4 +216,9 @@ func splitLabels(labels string) (map[string]string, error) {
 		result[unescapedName] = decodedValue
 	}
 	return result, nil
+}
+
+// SplitLabels parses the label path segment used by Pushgateway routes.
+func SplitLabels(labels string) (map[string]string, error) {
+	return splitLabels(labels)
 }
