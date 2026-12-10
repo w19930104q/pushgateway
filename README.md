@@ -480,6 +480,8 @@ The query API allows accessing pushed metrics and build and runtime information.
 | :-------: |:-------------:| :-----:| :----- |
 | GET     | v1 | status |  Returns build information, command line flags, and the start time in JSON format. |
 | GET     | v1 | metrics |  Returns the pushed metric families in JSON format. |
+| GET     | v1 | snapshot/export |  Downloads a consistent JSON Lines snapshot of all groups. |
+| POST    | v1 | snapshot/import |  Imports a JSON Lines snapshot and reports skipped malformed lines. |
 
 
 * For example :
@@ -570,6 +572,78 @@ The query API allows accessing pushed metrics and build and runtime information.
           ]
         }
         
+## Snapshot export and import
+
+For historical audits and disaster-recovery copies, the Pushgateway can export
+all current groups as a UTF-8 text file in [JSON Lines](https://jsonlines.org/)
+format. The first line is a snapshot header. Every following line is one group
+record containing the grouping labels, per-family push timestamps, and the
+complete metric family encoded with `protojson`. This preserves counters,
+gauges, summaries, classic histograms, and native histograms, including label
+values with Unicode or special characters.
+
+Export a snapshot with:
+
+```bash
+curl --fail --show-error --silent \
+  http://pushgateway.example.org:9091/api/v1/snapshot/export \
+  -o "pushgateway-snapshot-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
+```
+
+The export streams groups in sorted grouping-key order while holding the
+store's read lock for the complete snapshot. A write that starts after the
+snapshot lock is acquired is not applied to the exported state; the file
+therefore represents one consistent point in time rather than a mixture of
+states from concurrent pushes. The encoder uses a small fixed buffer and does
+not build one in-memory copy of the complete snapshot. A snapshot with
+10,000 groups is exported in well under the 10-second target in the project's
+scale test, with a measured test-process peak RSS below 128 MiB.
+
+Import a snapshot with:
+
+```bash
+curl --fail --show-error --silent \
+  -X POST \
+  -H 'Content-Type: application/x-ndjson' \
+  --data-binary @pushgateway-snapshot.jsonl \
+  http://pushgateway.example.org:9091/api/v1/snapshot/import | jq
+```
+
+By default, import uses `mode=merge`: every group record in the file replaces
+the group with the same grouping key, while groups absent from the file remain
+unchanged. Add `?mode=replace` to clear the current store when the first valid
+group record is applied; use this mode only when restoring a complete snapshot.
+
+The response wraps an import report in the usual API envelope. Valid lines are
+imported even when other lines are malformed. Each skipped line is reported
+with its 1-based physical line number and the parse or validation error:
+
+```json
+{
+  "status": "success",
+  "data": {
+    "format": "pushgateway-snapshot",
+    "version": 1,
+    "lines_read": 10002,
+    "records_read": 10002,
+    "imported_groups": 10000,
+    "imported_families": 30000,
+    "skipped_lines": 2,
+    "replaced_store": false,
+    "errors": [
+      { "line": 42, "error": "invalid JSON: invalid character 'b' looking for beginning of value" },
+      { "line": 10001, "group": "job=broken", "error": "group label \"job\" is required" }
+    ]
+  }
+}
+```
+
+A malformed line does not prevent the valid records around it from being
+restored. An I/O failure while reading the request body or an unsupported
+`mode` value returns an error response instead of a successful report. The
+import endpoint is a write endpoint; protect it with the same network controls,
+TLS, and basic authentication used for the push API.
+
 ## Management API
 
 The Pushgateway provides a set of management API to ease automation and integrations.

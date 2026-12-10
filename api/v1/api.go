@@ -78,6 +78,7 @@ func setCORS(w http.ResponseWriter) {
 type API struct {
 	logger      *slog.Logger
 	MetricStore storage.MetricStore
+	snapshots   snapshotStore
 	Flags       map[string]string
 	StartTime   time.Time
 	BuildInfo   map[string]string
@@ -94,13 +95,17 @@ func New(
 		l = promslog.NewNopLogger()
 	}
 
-	return &API{
+	api := &API{
 		StartTime:   time.Now(),
 		logger:      l,
 		MetricStore: ms,
 		Flags:       flags,
 		BuildInfo:   buildInfo,
 	}
+	if snapshots, ok := ms.(snapshotStore); ok {
+		api.snapshots = snapshots
+	}
+	return api
 }
 
 // Register registers the API handlers under their correct routes
@@ -120,6 +125,8 @@ func (api *API) Register(r *route.Router) {
 
 	r.Get("/status", wrap("api/v1/status", api.status))
 	r.Get("/metrics", wrap("api/v1/metrics", api.metrics))
+	r.Get("/snapshot/export", wrap("api/v1/snapshot_export", api.snapshotExport))
+	r.Post("/snapshot/import", wrap("api/v1/snapshot_import", api.snapshotImport))
 }
 
 type metrics struct {
@@ -195,6 +202,8 @@ func (api *API) respondError(w http.ResponseWriter, apiErr apiError, data any) {
 	switch apiErr.typ {
 	case errorBadData:
 		w.WriteHeader(http.StatusBadRequest)
+	case errorNotFound:
+		w.WriteHeader(http.StatusNotFound)
 	case errorInternal:
 		w.WriteHeader(http.StatusInternalServerError)
 	default:
