@@ -54,4 +54,36 @@ func TestPathPrefixPresenceInPage(t *testing.T) {
 		t.Errorf("Body does not contain %q.", pathPrefix+"/static")
 		t.Log(body)
 	}
+
+	for _, want := range []string{
+		"Group Management",
+		`id="groups-div"`,
+		`id="groups-tbody"`,
+		`id="cleanup-form"`,
+		`data-route-prefix="` + pathPrefix + `"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("status page does not contain %q", want)
+		}
+	}
+
+	functionsFile, err := asset.Assets.Open("static/functions.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer functionsFile.Close()
+	functionsBody, err := io.ReadAll(functionsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"pushgateway.switchToGroups",
+		"pushgateway.loadGroups",
+		"pushgateway.confirmCleanup",
+		"/groups/cleanup",
+	} {
+		if !strings.Contains(string(functionsBody), want) {
+			t.Errorf("embedded functions.js does not contain %q", want)
+		}
+	}
 }

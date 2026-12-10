@@ -78,6 +78,31 @@ func (m *MockMetricStore) Ready() error {
 	return nil
 }
 
+func (m *MockMetricStore) ListGroups() []storage.GroupSummary {
+	groups := make([]storage.GroupSummary, 0, len(m.metricGroups))
+	for key, group := range m.metricGroups {
+		groups = append(groups, storage.GroupSummary{
+			Key:          key,
+			Labels:       group.Labels,
+			MetricCount:  len(group.Metrics),
+			LastPushTime: time.Time{},
+		})
+	}
+	return groups
+}
+
+func (m *MockMetricStore) DeleteGroup(map[string]string) (bool, error) {
+	return true, nil
+}
+
+func (m *MockMetricStore) DeleteGroupByKey(string) (bool, error) {
+	return true, nil
+}
+
+func (m *MockMetricStore) CleanupStaleGroups(time.Duration, time.Time) (storage.CleanupGroupsResult, error) {
+	return storage.CleanupGroupsResult{}, nil
+}
+
 func ctxWithParams(params map[string]string, mainReq *http.Request) context.Context {
 	ctx := mainReq.Context()
 

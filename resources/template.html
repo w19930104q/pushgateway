@@ -30,7 +30,7 @@ limitations under the License.
 	<link type="text/css" rel="stylesheet" href="{{.PathPrefix}}/static/bootstrap4-glyphicons/css/bootstrap-glyphicons.min.css?v={{.BuildInfo.revision}}">
 </head>
 
-<body>
+<body data-route-prefix="{{.PathPrefix}}">
 	<nav class="navbar fixed-top navbar-expand-sm navbar-dark bg-dark">
 		<div class="container-fluid">
 			<button type="button" class="navbar-toggler" data-toggle="collapse" data-target="#nav-content" aria-expanded="false" aria-controls="nav-content" aria-label="Toggle navigation">
@@ -42,6 +42,9 @@ limitations under the License.
 				<ul class="navbar-nav">
 					<li class="nav-item active" onclick="pushgateway.switchToMetrics()" id="metrics-li">
 						<a class="nav-link" href="#">Metrics</a>
+					</li>
+					<li class="nav-item" onclick="pushgateway.switchToGroups()" id="groups-li">
+						<a class="nav-link" href="#">Group Management</a>
 					</li>
 					<li class="nav-item" onclick="pushgateway.switchToStatus()" id="status-li">
 						<a class="nav-link" href="#">Status</a>
@@ -61,26 +64,25 @@ limitations under the License.
 		</div>
 		{{- end}}
 		<div class="accordion" id="job-accordion">
-	{{- range .MetricGroups}}
+	{{- range $groupKey, $metricGroup := .MetricGroups}}
 	{{- $gCount := $data.Count}}
-	<div class="card">
+	<div class="card" data-group-key-base64="{{$groupKey | base64}}">
 		<div class="card-header" id="group-panel-{{$gCount}}">
 			<h2 class="mb-0">
 				<button class="btn btn-secondary collapsed" type="button" data-toggle="collapse" data-target="#j-{{$gCount}}" aria-expanded="false" aria-controls="j-{{$gCount}}">
 					<span class="toggle-icon glyphicon glyphicon-collapse-down"></span>
-					{{- $metricGroup := .}}
-					{{- range $i, $ln := .SortedLabels}}
+					{{- range $i, $ln := $metricGroup.SortedLabels}}
 					<span class="badge {{if eq $ln "job"}}badge-warning{{else if eq $ln "instance"}}badge-primary{{else}}badge-info{{end}}">{{formatLabelName $ln}}="{{index $metricGroup.Labels $ln}}"</span>
 					{{- end}}
 				</button>
 				{{- if not $metricGroup.LastPushSuccess}}<span class="badge badge-pill badge-danger" role="alert">Last push failed!</span>{{end}}
-				<button class="btn btn-xs btn-danger float-right" onclick="pushgateway.showDelModal({ {{range $i, $ln := .SortedLabels}}{{if $i}}, {{end}}'{{$ln}}': '{{index $metricGroup.Labels $ln}}'{{end}} }, { {{range $i, $ln := .SortedLabels}}{{if $i}}, {{end}}'{{$ln}}': '{{index $metricGroup.Labels $ln | base64}}'{{end}} }, 'group-panel-{{$gCount}}', event)">Delete Group</button>
+				<button class="btn btn-xs btn-danger float-right" onclick="pushgateway.showDelModal({ {{range $i, $ln := $metricGroup.SortedLabels}}{{if $i}}, {{end}}'{{$ln}}': '{{index $metricGroup.Labels $ln}}'{{end}} }, { {{range $i, $ln := $metricGroup.SortedLabels}}{{if $i}}, {{end}}'{{$ln}}': '{{index $metricGroup.Labels $ln | base64}}'{{end}} }, 'group-panel-{{$gCount}}', event)">Delete Group</button>
 			</h2>
 		</div>
 		<div id="j-{{$gCount}}" class="collapse" aria-labelledby="group-panel-{{$gCount}}" data-parent="#job-accordion">
 			<div class="card-body">
 				<div class="accordion" id="metric-accordion-{{$gCount}}">
-	{{- range $name, $tmf := .Metrics }}
+	{{- range $name, $tmf := $metricGroup.Metrics }}
 	{{- $mCount := $data.Count}}
 	<div class="card">
 		<div class="card-header" id="metric-panel-{{$mCount}}">
@@ -199,6 +201,38 @@ limitations under the License.
 		</div>
 	</div>
 
+	<div class="container-fluid" id="groups-div" style="display: none;">
+		<div class="card mb-3">
+			<div class="card-body">
+				<form id="cleanup-form" class="form-inline">
+					<label class="mr-2 mb-2" for="cleanup-days">Delete groups not updated for more than</label>
+					<input id="cleanup-days" name="older_than_days" type="number" min="1" step="1" value="30" class="form-control form-control-sm mr-2 mb-2" style="width: 96px;" required>
+					<span class="mr-3 mb-2">days</span>
+					<button type="submit" class="btn btn-sm btn-warning mb-2">Clean up stale groups</button>
+					<button type="button" id="refresh-groups" class="btn btn-sm btn-secondary ml-2 mb-2">Refresh</button>
+					<span id="groups-loaded-at" class="text-muted ml-3 mb-2"></span>
+				</form>
+				<div id="groups-message" class="alert" role="alert" style="display: none;"></div>
+				<div class="table-responsive">
+					<table class="table table-sm table-hover table-striped mb-0">
+						<thead>
+							<tr>
+								<th scope="col">Group key</th>
+								<th scope="col" class="text-right">Metric families</th>
+								<th scope="col">Last push</th>
+								<th scope="col">Push status</th>
+								<th scope="col" class="text-right">Actions</th>
+							</tr>
+						</thead>
+						<tbody id="groups-tbody">
+							<tr><td colspan="5" class="text-muted">Loading groups…</td></tr>
+						</tbody>
+					</table>
+				</div>
+			</div>
+		</div>
+	</div>
+
 	<div class="container-fluid" id="status-div" style="display: none;">
 		<h2>Runtime Information</h2>
 		<table class="table table-condensed table-bordered table-striped">
@@ -277,5 +311,26 @@ limitations under the License.
 		</div>
 	</div>
 	
+	<!-- cleanup stale groups modal -->
+	<div id="cleanup-modal" class="modal fade" tabindex="-1" role="dialog" aria-labelledby="cleanup-header" aria-hidden="true">
+		<div class="modal-dialog modal-sm">
+			<div class="modal-content">
+				<div class="modal-header">
+					<h5 class="modal-title" id="cleanup-header">Clean Up Stale Groups</h5>
+					<button type="button" class="close" data-dismiss="modal" aria-label="Close">
+						<span aria-hidden="true">&times;</span>
+					</button>
+				</div>
+				<div class="modal-body">
+					<p id="cleanup-modal-msg"><!-- To be filled dynamically. --></p>
+				</div>
+				<div class="modal-footer">
+					<button class="btn btn-secondary" data-dismiss="modal">Cancel</button>
+					<button class="btn btn-primary btn-warning" onclick="pushgateway.confirmCleanup()">Clean Up</button>
+				</div>
+			</div>
+		</div>
+	</div>
+
 </body>
 </html>

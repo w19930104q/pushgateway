@@ -46,6 +46,20 @@ type MetricStore interface {
 	// deep copy of the internal state of the MetricStore and completely
 	// owned by the caller.
 	GetMetricFamiliesMap() GroupingKeyToMetricGroup
+	// ListGroups returns a sorted summary of all currently stored grouping
+	// keys. The returned labels map is owned by the caller.
+	ListGroups() []GroupSummary
+	// DeleteGroup immediately removes the group identified by labels. It
+	// returns false if no such group existed.
+	DeleteGroup(labels map[string]string) (bool, error)
+	// DeleteGroupByKey immediately removes the group with the canonical
+	// grouping key returned by ListGroups. It returns false if no such group
+	// existed.
+	DeleteGroupByKey(key string) (bool, error)
+	// CleanupStaleGroups removes groups whose most recent stored update is
+	// older than olderThan relative to now. A zero now is replaced with the
+	// current time.
+	CleanupStaleGroups(olderThan time.Duration, now time.Time) (CleanupGroupsResult, error)
 	// Shutdown must only be called after the caller has made sure that
 	// SubmitWriteRequests is not called anymore. (If it is called later,
 	// the request might get submitted, but not processed anymore.) The
@@ -104,6 +118,23 @@ type WriteRequest struct {
 // GroupingKeyToMetricGroup is the first level of the metric store, keyed by
 // grouping key.
 type GroupingKeyToMetricGroup map[string]MetricGroup
+
+// GroupSummary contains the management-relevant metadata for one grouping key.
+type GroupSummary struct {
+	Key                string
+	Labels             map[string]string
+	MetricCount        int
+	LastPushTime       time.Time
+	LastPushSuccessful bool
+}
+
+// CleanupGroupsResult describes a bulk stale-group cleanup.
+type CleanupGroupsResult struct {
+	Cutoff        time.Time
+	ScannedGroups int
+	DeletedCount  int
+	DeletedGroups []GroupSummary
+}
 
 // MetricGroup adds the grouping labels to a NameToTimestampedMetricFamilyMap.
 type MetricGroup struct {

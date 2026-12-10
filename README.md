@@ -480,6 +480,10 @@ The query API allows accessing pushed metrics and build and runtime information.
 | :-------: |:-------------:| :-----:| :----- |
 | GET     | v1 | status |  Returns build information, command line flags, and the start time in JSON format. |
 | GET     | v1 | metrics |  Returns the pushed metric families in JSON format. |
+| GET     | v1 | groups |  Lists all grouping keys with labels, metric-family count, last push time, and push status. |
+| DELETE | v1 | groups |  Deletes one group identified by a JSON `labels` object. |
+| DELETE | v1 | groups/:key_base64 |  Deletes one group identified by the base64url-encoded canonical grouping key. |
+| POST    | v1 | groups/cleanup |  Deletes all groups whose last update is older than `older_than_days`. |
 
 
 * For example :
@@ -570,6 +574,60 @@ The query API allows accessing pushed metrics and build and runtime information.
           ]
         }
         
+The web UI includes a **Group Management** tab with the same list and actions.
+The group list is sorted oldest last update first. `metric_count` is the
+number of stored metric families in the group, including the built-in
+`push_time_seconds` and `push_failure_time_seconds` families.
+
+List groups:
+
+```bash
+curl -sS http://pushgateway.example.org:9091/api/v1/groups | jq
+```
+
+Delete a specific group by its labels. This management endpoint applies the
+deletion immediately and returns after the current state has been updated:
+
+```bash
+curl -X DELETE \
+  -H 'Content-Type: application/json' \
+  --data '{"labels":{"job":"old-batch","instance":"worker-1"}}' \
+  http://pushgateway.example.org:9091/api/v1/groups
+```
+
+The `key_base64` value from `GET /api/v1/groups` can also be used:
+
+```bash
+curl -X DELETE \
+  http://pushgateway.example.org:9091/api/v1/groups/aW5zdGFuY2X_b25l_2pvYv91aS1jaGVjaw
+```
+
+Batch-delete groups that have not been updated for more than 30 days. The
+parameter accepts a positive number of days, including fractional values. The
+response contains the scanned count, deleted count, cutoff time, and the
+deleted group summaries. The bulk operation uses one storage critical section
+rather than one request or queue entry per group:
+
+```bash
+curl -X POST \
+  -H 'Content-Type: application/json' \
+  --data '{"older_than_days":30}' \
+  http://pushgateway.example.org:9091/api/v1/groups/cleanup | jq
+```
+
+The same retention can be supplied as a query parameter. `days` is accepted as
+an alias for `older_than_days`:
+
+```bash
+curl -X POST \
+  'http://pushgateway.example.org:9091/api/v1/groups/cleanup?older_than_days=30'
+```
+
+```bash
+curl -X POST \
+  'http://pushgateway.example.org:9091/api/v1/groups/cleanup?days=30'
+```
+
 ## Management API
 
 The Pushgateway provides a set of management API to ease automation and integrations.

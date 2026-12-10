@@ -120,6 +120,10 @@ func (api *API) Register(r *route.Router) {
 
 	r.Get("/status", wrap("api/v1/status", api.status))
 	r.Get("/metrics", wrap("api/v1/metrics", api.metrics))
+	r.Get("/groups", wrap("api/v1/groups", api.groups))
+	r.Del("/groups", wrap("api/v1/groups-delete", api.deleteGroup))
+	r.Del("/groups/:key", wrap("api/v1/groups-delete-by-key", api.deleteGroupByKey))
+	r.Post("/groups/cleanup", wrap("api/v1/groups-cleanup", api.cleanupGroups))
 }
 
 type metrics struct {
@@ -197,6 +201,8 @@ func (api *API) respondError(w http.ResponseWriter, apiErr apiError, data any) {
 		w.WriteHeader(http.StatusBadRequest)
 	case errorInternal:
 		w.WriteHeader(http.StatusInternalServerError)
+	case errorNotFound:
+		w.WriteHeader(http.StatusNotFound)
 	default:
 		panic(fmt.Sprintf("unknown error type %q", apiErr.Error()))
 	}

@@ -51,6 +51,7 @@ type DiskMetricStore struct {
 	writeQueue      chan WriteRequest
 	drain           chan struct{}
 	done            chan error
+	persistNotify   chan struct{}
 	metricGroups    GroupingKeyToMetricGroup
 	persistenceFile string
 	predefinedHelp  map[string]string
@@ -87,6 +88,7 @@ func NewDiskMetricStore(
 		writeQueue:      make(chan WriteRequest, writeQueueCapacity),
 		drain:           make(chan struct{}),
 		done:            make(chan error),
+		persistNotify:   make(chan struct{}, 1),
 		metricGroups:    GroupingKeyToMetricGroup{},
 		persistenceFile: persistenceFile,
 		logger:          logger,
@@ -242,6 +244,11 @@ func (dms *DiskMetricStore) loop(persistenceInterval time.Duration) {
 		case lastPersist = <-persistDone:
 			persistScheduled = false
 			checkPersist() // In case something has been written in the meantime.
+		case <-dms.persistNotify:
+			// Management operations mutate the store directly. Treat them like
+			// writes for the purpose of scheduling the debounced persistence.
+			lastWrite = time.Now()
+			checkPersist()
 		case <-dms.drain:
 			// Prevent a scheduled persist from firing later.
 			if persistTimer != nil {
