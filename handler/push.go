@@ -60,8 +60,16 @@ func Push(
 	ms storage.MetricStore,
 	replace, check, jobBase64Encoded bool,
 	logger *slog.Logger,
+	rateLimiter *PushRateLimiter,
 ) func(http.ResponseWriter, *http.Request) {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if rateLimiter != nil && !rateLimiter.Allow(r) {
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "push rate limit exceeded: too many requests from this client", http.StatusTooManyRequests)
+			logger.Debug("push rate limit exceeded", "source", r.RemoteAddr)
+			return
+		}
+
 		job := route.Param(r.Context(), "job")
 		if jobBase64Encoded {
 			var err error

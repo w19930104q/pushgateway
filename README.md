@@ -59,6 +59,33 @@ By default, Pushgateway does not persist metrics. However, the `--persistence.fi
 allows you to specify a file in which the pushed metrics will be
 persisted (so that they survive restarts of the Pushgateway).
 
+### Push rate limiting
+
+Push requests can be limited per client to protect the Pushgateway from a
+single noisy pusher. Set `--push.rate-limit` to the default maximum number of
+accepted `POST` and `PUT` requests per second for each client. A request above
+the quota is rejected with HTTP status `429 Too Many Requests`, a
+`Retry-After: 1` header, and an explanatory plain-text body. Rejected requests
+are not parsed or submitted to the metric store.
+
+By default, the client ID is the peer IP address. To identify clients behind a
+trusted reverse proxy, set `--push.rate-limit-client-header` to a header set by
+that proxy, such as `X-Forwarded-For`. For comma-separated forwarding headers,
+the first value is used. Only configure a header that untrusted clients cannot
+spoof.
+
+Individual clients can override the default quota with repeated
+`--push.rate-limit-quota` flags in `client=requests-per-second` form:
+
+```bash
+pushgateway \
+  --push.rate-limit=100 \
+  --push.rate-limit-quota=192.0.2.10=200 \
+  --push.rate-limit-quota=tenant-a=50
+```
+
+Rate limiting is disabled when `--push.rate-limit` is zero (the default).
+
 ### Using Docker
 
 You can deploy the Pushgateway using the [prom/pushgateway](https://hub.docker.com/r/prom/pushgateway) Docker image.
@@ -602,6 +629,20 @@ The Pushgateway exposes the following metrics via the configured
   - `promhttp_metric_handler_requests_...`
 - A number of metrics specific to the Pushgateway, as documented by the example
   scrape below.
+
+When push rate limiting is enabled, the following additional metrics are
+exposed:
+- `pushgateway_push_rate_limit_requests_total{client,result}` counts allowed
+  and rejected push requests.
+- `pushgateway_push_rate_limit_current_requests{client}` reports accepted
+  requests in the current one-second window.
+- `pushgateway_push_rate_limit_max_requests_per_second{client}` reports the
+  configured quota.
+- `pushgateway_push_rate_limit_active_clients` reports the number of tracked
+  clients.
+
+Idle clients are removed from the metrics after two minutes. Rejected pushes
+are also counted as `pushgateway_http_requests_total{code="429",handler="push"}`.
 
 ```
 # HELP pushgateway_build_info A metric with a constant '1' value labeled by version, revision, branch, and goversion from which pushgateway was built.

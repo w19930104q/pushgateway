@@ -66,6 +66,9 @@ func main() {
 		persistenceFile     = app.Flag("persistence.file", "File to persist metrics. If empty, metrics are only kept in memory.").Default("").String()
 		persistenceInterval = app.Flag("persistence.interval", "The minimum interval at which to write out the persistence file.").Default("5m").Duration()
 		pushUnchecked       = app.Flag("push.disable-consistency-check", "Do not check consistency of pushed metrics. DANGEROUS.").Default("false").Bool()
+		pushRateLimit       = app.Flag("push.rate-limit", "Maximum number of accepted push requests per second from each client. Zero disables push rate limiting.").Default("0").Int()
+		pushRateLimitHeader = app.Flag("push.rate-limit-client-header", "HTTP header used as the client ID for push rate limiting. When empty, the peer IP is used.").Default("").String()
+		pushRateLimitQuotas = app.Flag("push.rate-limit-quota", "Per-client push request quota, in client=requests-per-second form. Can be repeated. Requires --push.rate-limit to be set.").Strings()
 		pushUTF8Names       = app.Flag("push.enable-utf8-names", "Allow UTF-8 characters in metric and label names.").Default("false").Bool()
 		promlogConfig       = promslog.Config{Style: promslog.GoKitStyle}
 	)
@@ -74,6 +77,28 @@ func main() {
 	app.HelpFlag.Short('h')
 	kingpin.MustParse(app.Parse(os.Args[1:]))
 	logger := promslog.New(&promlogConfig)
+
+	clientRateLimits, err := handler.ParseClientRateLimits(*pushRateLimitQuotas)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+
+	var pushRateLimiter *handler.PushRateLimiter
+	if *pushRateLimit > 0 {
+		pushRateLimiter, err = handler.NewPushRateLimiter(handler.PushRateLimitConfig{
+			DefaultLimit: *pushRateLimit,
+			ClientLimits: clientRateLimits,
+			ClientHeader: *pushRateLimitHeader,
+		}, prometheus.DefaultRegisterer)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+	} else if len(clientRateLimits) > 0 {
+		fmt.Fprintln(os.Stderr, "--push.rate-limit-quota requires --push.rate-limit to be greater than zero")
+		os.Exit(2)
+	}
 
 	*routePrefix = computeRoutePrefix(*routePrefix, *externalURL)
 	externalPathPrefix := computeRoutePrefix("", *externalURL)
@@ -124,11 +149,11 @@ func main() {
 	pushAPIPath := *routePrefix + "/metrics"
 	for _, suffix := range []string{"", handler.Base64Suffix} {
 		jobBase64Encoded := suffix == handler.Base64Suffix
-		r.Put(pushAPIPath+"/job"+suffix+"/:job/*labels", handler.Push(ms, true, !*pushUnchecked, jobBase64Encoded, logger))
-		r.Post(pushAPIPath+"/job"+suffix+"/:job/*labels", handler.Push(ms, false, !*pushUnchecked, jobBase64Encoded, logger))
+		r.Put(pushAPIPath+"/job"+suffix+"/:job/*labels", handler.Push(ms, true, !*pushUnchecked, jobBase64Encoded, logger, pushRateLimiter))
+		r.Post(pushAPIPath+"/job"+suffix+"/:job/*labels", handler.Push(ms, false, !*pushUnchecked, jobBase64Encoded, logger, pushRateLimiter))
 		r.Del(pushAPIPath+"/job"+suffix+"/:job/*labels", handler.Delete(ms, jobBase64Encoded, logger))
-		r.Put(pushAPIPath+"/job"+suffix+"/:job", handler.Push(ms, true, !*pushUnchecked, jobBase64Encoded, logger))
-		r.Post(pushAPIPath+"/job"+suffix+"/:job", handler.Push(ms, false, !*pushUnchecked, jobBase64Encoded, logger))
+		r.Put(pushAPIPath+"/job"+suffix+"/:job", handler.Push(ms, true, !*pushUnchecked, jobBase64Encoded, logger, pushRateLimiter))
+		r.Post(pushAPIPath+"/job"+suffix+"/:job", handler.Push(ms, false, !*pushUnchecked, jobBase64Encoded, logger, pushRateLimiter))
 		r.Del(pushAPIPath+"/job"+suffix+"/:job", handler.Delete(ms, jobBase64Encoded, logger))
 	}
 	r.Get(*routePrefix+"/static/*filepath", handler.Static(asset.Assets, *routePrefix).ServeHTTP)
@@ -194,7 +219,7 @@ func main() {
 	server := &http.Server{Handler: mux}
 
 	go shutdownServerOnQuit(server, quitCh, logger)
-	err := web.ListenAndServe(server, webConfig, logger)
+	err = web.ListenAndServe(server, webConfig, logger)
 
 	// In the case of a graceful shutdown, do not log the error.
 	if err == http.ErrServerClosed {

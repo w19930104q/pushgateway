@@ -114,9 +114,9 @@ func TestPush(t *testing.T) {
 	mms := MockMetricStore{}
 	mmsWithErr := MockMetricStore{err: errors.New("testerror")}
 	// false, true, false → no replace, check consistency, no base64 encoding.
-	handler := Push(&mms, false, true, false, logger)
-	handlerWithErr := Push(&mmsWithErr, false, true, false, logger)
-	handlerBase64 := Push(&mms, false, true, true, logger)
+	handler := Push(&mms, false, true, false, logger, nil)
+	handlerWithErr := Push(&mmsWithErr, false, true, false, logger, nil)
+	handlerBase64 := Push(&mms, false, true, true, logger, nil)
 	req, err := http.NewRequest("POST", "http://example.org/", &bytes.Buffer{})
 	if err != nil {
 		t.Fatal(err)
@@ -440,8 +440,8 @@ func TestPushUTF8(t *testing.T) {
 	ValidationScheme = model.UTF8Validation
 	EscapingScheme = model.ValueEncodingEscaping
 	mms := MockMetricStore{}
-	handler := Push(&mms, false, true, false, logger)
-	handlerBase64 := Push(&mms, false, true, true, logger)
+	handler := Push(&mms, false, true, false, logger, nil)
+	handlerBase64 := Push(&mms, false, true, true, logger, nil)
 
 	// With job name, instance name, UTF-8 escaped label name in params, UTF-8 metric name and text content.
 	mms.lastWriteRequest = storage.WriteRequest{}
