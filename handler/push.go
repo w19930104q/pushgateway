@@ -31,6 +31,7 @@ import (
 	"github.com/prometheus/common/route"
 	"google.golang.org/protobuf/encoding/protodelim"
 
+	"github.com/prometheus/pushgateway/auth"
 	"github.com/prometheus/pushgateway/storage"
 )
 
@@ -60,7 +61,12 @@ func Push(
 	ms storage.MetricStore,
 	replace, check, jobBase64Encoded bool,
 	logger *slog.Logger,
+	authManagers ...*auth.Manager,
 ) func(http.ResponseWriter, *http.Request) {
+	var authorizer *auth.Manager
+	if len(authManagers) > 0 {
+		authorizer = authManagers[0]
+	}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		job := route.Param(r.Context(), "job")
 		if jobBase64Encoded {
@@ -84,6 +90,14 @@ func Push(
 			return
 		}
 		labels["job"] = job
+
+		if authorizer != nil {
+			groupKey := storage.GroupingKeyFor(labels)
+			if _, err := authorizer.AuthorizeRequest(r, groupKey); err != nil {
+				rejectAuthorization(w, logger, r, groupKey, err)
+				return
+			}
+		}
 
 		var metricFamilies map[string]*dto.MetricFamily
 		ctMediatype, ctParams, ctErr := mime.ParseMediaType(r.Header.Get("Content-Type"))

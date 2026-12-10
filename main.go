@@ -46,6 +46,7 @@ import (
 
 	api_v1 "github.com/prometheus/pushgateway/api/v1"
 	"github.com/prometheus/pushgateway/asset"
+	"github.com/prometheus/pushgateway/auth"
 	"github.com/prometheus/pushgateway/handler"
 	"github.com/prometheus/pushgateway/storage"
 )
@@ -67,6 +68,9 @@ func main() {
 		persistenceInterval = app.Flag("persistence.interval", "The minimum interval at which to write out the persistence file.").Default("5m").Duration()
 		pushUnchecked       = app.Flag("push.disable-consistency-check", "Do not check consistency of pushed metrics. DANGEROUS.").Default("false").Bool()
 		pushUTF8Names       = app.Flag("push.enable-utf8-names", "Allow UTF-8 characters in metric and label names.").Default("false").Bool()
+		authEnabled         = app.Flag("auth.group-write-permissions", "Require valid credentials and group-level write authorization for push and delete endpoints.").Default("true").Bool()
+		authAdminID         = app.Flag("auth.admin-account", "Account ID of the bootstrap administrator for authorization management endpoints.").Default("admin").String()
+		authAdminToken      = app.Flag("auth.admin-token", "Token or password for the bootstrap administrator. If empty, PUSHGATEWAY_AUTH_ADMIN_TOKEN is used; otherwise a random token is generated and logged.").Default("").String()
 		promlogConfig       = promslog.Config{Style: promslog.GoKitStyle}
 	)
 	promslogflag.AddFlags(app, &promlogConfig)
@@ -93,6 +97,7 @@ func main() {
 			flags[f.Name] = f.Value.String()
 		}
 	}
+	redactSensitiveFlags(flags)
 
 	ms := storage.NewDiskMetricStore(*persistenceFile, *persistenceInterval, prometheus.DefaultGatherer, logger)
 
@@ -102,6 +107,34 @@ func main() {
 	} else {
 		handler.EscapingScheme = model.NoEscaping
 		handler.ValidationScheme = model.LegacyValidation
+	}
+
+	var authorizer *auth.Manager
+	if *authEnabled {
+		adminToken := *authAdminToken
+		if adminToken == "" {
+			adminToken = os.Getenv("PUSHGATEWAY_AUTH_ADMIN_TOKEN")
+		}
+		if adminToken == "" {
+			generatedToken, err := auth.GenerateToken()
+			if err != nil {
+				logger.Error("could not generate bootstrap administrator token", "err", err)
+				os.Exit(1)
+			}
+			adminToken = generatedToken
+			logger.Info(
+				"generated bootstrap administrator credential; use it as a Bearer token or Basic-auth password",
+				"admin_account", *authAdminID,
+				"admin_token", adminToken,
+			)
+		}
+		authorizer = auth.NewManager(auth.Config{
+			AdminID:    *authAdminID,
+			AdminToken: adminToken,
+		})
+		logger.Info("group-level write authorization enabled", "admin_account", *authAdminID)
+	} else {
+		logger.Warn("group-level write authorization disabled; push and delete endpoints accept anonymous requests")
 	}
 
 	// Create a Gatherer combining the DefaultGatherer and the metrics from the metric store.
@@ -124,12 +157,12 @@ func main() {
 	pushAPIPath := *routePrefix + "/metrics"
 	for _, suffix := range []string{"", handler.Base64Suffix} {
 		jobBase64Encoded := suffix == handler.Base64Suffix
-		r.Put(pushAPIPath+"/job"+suffix+"/:job/*labels", handler.Push(ms, true, !*pushUnchecked, jobBase64Encoded, logger))
-		r.Post(pushAPIPath+"/job"+suffix+"/:job/*labels", handler.Push(ms, false, !*pushUnchecked, jobBase64Encoded, logger))
-		r.Del(pushAPIPath+"/job"+suffix+"/:job/*labels", handler.Delete(ms, jobBase64Encoded, logger))
-		r.Put(pushAPIPath+"/job"+suffix+"/:job", handler.Push(ms, true, !*pushUnchecked, jobBase64Encoded, logger))
-		r.Post(pushAPIPath+"/job"+suffix+"/:job", handler.Push(ms, false, !*pushUnchecked, jobBase64Encoded, logger))
-		r.Del(pushAPIPath+"/job"+suffix+"/:job", handler.Delete(ms, jobBase64Encoded, logger))
+		r.Put(pushAPIPath+"/job"+suffix+"/:job/*labels", handler.Push(ms, true, !*pushUnchecked, jobBase64Encoded, logger, authorizer))
+		r.Post(pushAPIPath+"/job"+suffix+"/:job/*labels", handler.Push(ms, false, !*pushUnchecked, jobBase64Encoded, logger, authorizer))
+		r.Del(pushAPIPath+"/job"+suffix+"/:job/*labels", handler.Delete(ms, jobBase64Encoded, logger, authorizer))
+		r.Put(pushAPIPath+"/job"+suffix+"/:job", handler.Push(ms, true, !*pushUnchecked, jobBase64Encoded, logger, authorizer))
+		r.Post(pushAPIPath+"/job"+suffix+"/:job", handler.Push(ms, false, !*pushUnchecked, jobBase64Encoded, logger, authorizer))
+		r.Del(pushAPIPath+"/job"+suffix+"/:job", handler.Delete(ms, jobBase64Encoded, logger, authorizer))
 	}
 	r.Get(*routePrefix+"/static/*filepath", handler.Static(asset.Assets, *routePrefix).ServeHTTP)
 
@@ -186,7 +219,17 @@ func main() {
 	av1 := route.New()
 	apiv1.Register(av1)
 	if *enableAdminAPI {
-		av1.Put("/admin/wipe", handler.WipeMetricStore(ms, logger).ServeHTTP)
+		wipeHandler := handler.WipeMetricStore(ms, logger)
+		if authorizer != nil {
+			adminAPI := handler.NewAuthAdminAPI(authorizer, logger)
+			adminAPI.Register(av1)
+			av1.Put("/admin/wipe", adminAPI.AdminOnly(wipeHandler).ServeHTTP)
+		} else {
+			av1.Put("/admin/wipe", wipeHandler.ServeHTTP)
+		}
+	}
+	if !*enableAdminAPI && *authEnabled {
+		logger.Info("group-level authorization is active, but authorization management endpoints are disabled; start with --web.enable-admin-api to manage accounts and group ownership")
 	}
 
 	mux.Handle(apiPath+"/v1/", http.StripPrefix(apiPath+"/v1", av1))
@@ -228,6 +271,22 @@ func decodeRequest(h http.Handler) http.Handler {
 
 		h.ServeHTTP(w, r)
 	})
+}
+
+// redactSensitiveFlags prevents credentials supplied through command-line
+// flags from being exposed by the status API or the web status page.
+func redactSensitiveFlags(flags map[string]string) {
+	for name, value := range flags {
+		if value == "" {
+			continue
+		}
+		lowerName := strings.ToLower(name)
+		if strings.Contains(lowerName, "token") ||
+			strings.Contains(lowerName, "password") ||
+			strings.Contains(lowerName, "secret") {
+			flags[name] = "***redacted***"
+		}
+	}
 }
 
 func handlePprof(w http.ResponseWriter, r *http.Request) {

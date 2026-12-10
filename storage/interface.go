@@ -105,6 +105,13 @@ type WriteRequest struct {
 // grouping key.
 type GroupingKeyToMetricGroup map[string]MetricGroup
 
+// GroupingKeyFor returns the canonical key used by the metric store for the
+// supplied grouping labels. It is exported so authorization and HTTP layers
+// can check the exact same group identity as the storage layer.
+func GroupingKeyFor(labels map[string]string) string {
+	return groupingKeyFor(labels)
+}
+
 // MetricGroup adds the grouping labels to a NameToTimestampedMetricFamilyMap.
 type MetricGroup struct {
 	Labels  map[string]string

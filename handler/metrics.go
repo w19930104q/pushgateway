@@ -45,6 +45,13 @@ var (
 		},
 		[]string{"method"},
 	)
+	authRejections = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "pushgateway_auth_rejections_total",
+			Help: "HTTP write or administration requests rejected by group-level authorization.",
+		},
+		[]string{"reason"},
+	)
 )
 
 // InstrumentWithCounter instruments an HTTP handler with a basic counter.

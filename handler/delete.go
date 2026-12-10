@@ -21,13 +21,25 @@ import (
 
 	"github.com/prometheus/common/route"
 
+	"github.com/prometheus/pushgateway/auth"
 	"github.com/prometheus/pushgateway/storage"
 )
 
-// Delete returns a handler that accepts delete requests.
+// Delete returns a handler that accepts delete requests. When an authorization
+// manager is supplied, the caller must be authenticated and authorized for
+// the exact grouping key.
 //
 // The returned handler is already instrumented for Prometheus.
-func Delete(ms storage.MetricStore, jobBase64Encoded bool, logger *slog.Logger) func(http.ResponseWriter, *http.Request) {
+func Delete(
+	ms storage.MetricStore,
+	jobBase64Encoded bool,
+	logger *slog.Logger,
+	authManagers ...*auth.Manager,
+) func(http.ResponseWriter, *http.Request) {
+	var authorizer *auth.Manager
+	if len(authManagers) > 0 {
+		authorizer = authManagers[0]
+	}
 	instrumentedHandler := InstrumentWithCounter(
 		"delete",
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -53,6 +65,13 @@ func Delete(ms storage.MetricStore, jobBase64Encoded bool, logger *slog.Logger) 
 				return
 			}
 			labels["job"] = job
+			if authorizer != nil {
+				groupKey := storage.GroupingKeyFor(labels)
+				if _, err := authorizer.AuthorizeRequest(r, groupKey); err != nil {
+					rejectAuthorization(w, logger, r, groupKey, err)
+					return
+				}
+			}
 			ms.SubmitWriteRequest(storage.WriteRequest{
 				Labels:    labels,
 				Timestamp: time.Now(),

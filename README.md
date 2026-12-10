@@ -105,6 +105,11 @@ Pushed metrics are managed in groups, identified by a grouping key of any
 number of labels, of which the first must be the `job` label. The groups are
 easy to inspect via the web interface.
 
+The push and delete endpoints now require a valid account credential and a
+grant for the exact grouping key. See [Group-level write
+authorization](#group-level-write-authorization) for account setup and the
+management API.
+
 *For implications of special characters in label values see the [URL
 section](#url) below.*
 
@@ -112,13 +117,13 @@ Examples:
 
 * Push a single sample into the group identified by `{job="some_job"}`:
 
-        echo "some_metric 3.14" | curl --data-binary @- http://pushgateway.example.org:9091/metrics/job/some_job
+        echo "some_metric 3.14" | curl -H "Authorization: Bearer $PUSH_TOKEN" --data-binary @- http://pushgateway.example.org:9091/metrics/job/some_job
 
   Since no type information has been provided, `some_metric` will be of type `untyped`.
 
 * Push something more complex into the group identified by `{job="some_job",instance="some_instance"}`:
 
-        cat <<EOF | curl --data-binary @- http://pushgateway.example.org:9091/metrics/job/some_job/instance/some_instance
+        cat <<EOF | curl -H "Authorization: Bearer $PUSH_TOKEN" --data-binary @- http://pushgateway.example.org:9091/metrics/job/some_job/instance/some_instance
         # TYPE some_metric counter
         some_metric{label="val1"} 42
         # TYPE another_metric gauge
@@ -132,18 +137,18 @@ Examples:
 * Delete all metrics in the group identified by
   `{job="some_job",instance="some_instance"}`:
 
-        curl -X DELETE http://pushgateway.example.org:9091/metrics/job/some_job/instance/some_instance
+        curl -X DELETE -H "Authorization: Bearer $PUSH_TOKEN" http://pushgateway.example.org:9091/metrics/job/some_job/instance/some_instance
 
 * Delete all metrics in the group identified by `{job="some_job"}` (note that
   this does not include metrics in the
   `{job="some_job",instance="some_instance"}` group from the previous example,
   even if those metrics have the same job label):
 
-        curl -X DELETE http://pushgateway.example.org:9091/metrics/job/some_job
+        curl -X DELETE -H "Authorization: Bearer $PUSH_TOKEN" http://pushgateway.example.org:9091/metrics/job/some_job
         
 * Delete all metrics in all groups (requires to enable the admin API via the command line flag `--web.enable-admin-api`):
 
-        curl -X PUT http://pushgateway.example.org:9091/api/v1/admin/wipe
+        curl -X PUT -H "Authorization: Bearer $ADMIN_TOKEN" http://pushgateway.example.org:9091/api/v1/admin/wipe
 
 #### Note for MS Windows users
 
@@ -440,9 +445,94 @@ header `Content-Encoding: gzip` or `Content-Encoding: snappy` to do so.
 Examples:
 
 ```bash
-echo "some_metric 3.14" | gzip | curl -H 'Content-Encoding: gzip' --data-binary @- http://pushgateway.example.org:9091/metrics/job/some_job
-echo "some_metric 3.14" | snzip | curl -H 'Content-Encoding: snappy' --data-binary @- http://pushgateway.example.org:9091/metrics/job/some_job
+echo "some_metric 3.14" | gzip | curl -H 'Content-Encoding: gzip' -H "Authorization: Bearer $PUSH_TOKEN" --data-binary @- http://pushgateway.example.org:9091/metrics/job/some_job
+echo "some_metric 3.14" | snzip | curl -H 'Content-Encoding: snappy' -H "Authorization: Bearer $PUSH_TOKEN" --data-binary @- http://pushgateway.example.org:9091/metrics/job/some_job
 ```
+
+### Group-level write authorization
+
+The Pushgateway enforces group-level write permissions for `PUT`, `POST`, and
+`DELETE` requests under `/metrics/...` when
+`--auth.group-write-permissions=true` (the default). A group is identified by
+the same canonical grouping key used by the storage layer: the sorted
+`job` label and all URL grouping labels. Every group key can belong to one or
+more accounts, and an account can write only to groups explicitly granted to
+it.
+
+Credentials can be supplied in one of these forms:
+
+* `Authorization: Bearer <account-token>`
+* `Authorization: Basic <base64(account-id:account-token)>`
+* `X-Auth-Token: <account-token>`
+
+Missing or invalid credentials return `401 Unauthorized` and are logged with
+the rejection reason, remote address, request path, and group key. A valid
+account without a grant, or a disabled account, returns `403 Forbidden`. Token
+values are never written to logs. The
+`pushgateway_auth_rejections_total{reason="..."}` counter exposes rejection
+counts by reason.
+
+The bootstrap administrator is account `admin` by default. Its token is taken
+from `--auth.admin-token`, then the `PUSHGATEWAY_AUTH_ADMIN_TOKEN`
+environment variable. If neither is set, the Pushgateway generates a random
+token and logs it once at startup. Authorization management endpoints are
+mounted under the existing Admin API and therefore also require
+`--web.enable-admin-api`. Every management request must present an
+administrator credential.
+
+Create an account and grant it a group:
+
+```bash
+export ADMIN_TOKEN='choose-a-long-random-admin-token'
+export PUSH_ACCOUNT='alice'
+export PUSH_TOKEN='choose-a-long-random-alice-token'
+
+curl -sS -X POST http://pushgateway.example.org:9091/api/v1/admin/accounts \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d "{\"id\":\"$PUSH_ACCOUNT\",\"token\":\"$PUSH_TOKEN\"}"
+
+curl -sS -X PUT http://pushgateway.example.org:9091/api/v1/admin/group-owners \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d "{\"labels\":{\"job\":\"some_job\",\"instance\":\"some_instance\"},\"account_id\":\"$PUSH_ACCOUNT\"}"
+
+echo 'some_metric 3.14' | \
+  curl -sS -X POST \
+    -H "Authorization: Bearer $PUSH_TOKEN" \
+    --data-binary @- \
+    http://pushgateway.example.org:9091/metrics/job/some_job/instance/some_instance
+```
+
+Omitting `token` when creating an account generates a strong token; the
+plaintext token is returned once in the creation response. To grant another
+account access to the same group, call the group-owner endpoint again with the
+new `account_id`.
+
+Management endpoints are:
+
+| Method | Path | Body / parameters | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/admin/accounts` | — | List accounts |
+| `POST` | `/api/v1/admin/accounts` | `{"id":"alice","token":"...","admin":false}` | Create an account |
+| `PUT` | `/api/v1/admin/accounts/:id` | `{"enabled":true,"admin":false,"token":"..."}` | Update or rotate an account |
+| `DELETE` | `/api/v1/admin/accounts/:id` | — | Delete an account and all its grants |
+| `GET` | `/api/v1/admin/group-owners` | — | List group-to-account grants |
+| `PUT`/`POST` | `/api/v1/admin/group-owners` | `{"labels":{"job":"..."},"account_id":"alice"}` or `{"group_key":"...","account_id":"alice"}` | Add a group owner |
+| `DELETE` | `/api/v1/admin/group-owners` | Same JSON body or query parameters | Remove a group owner |
+
+The same resources are also available under the `/api/v1/admin/users` and
+`/api/v1/admin/groups/owners` path aliases. Successful state responses include
+an `X-Auth-Revision` header. All account and grant changes are serialized by a
+write lock and receive a monotonically increasing revision; concurrent changes
+therefore take effect in the lock serialization order and never lose updates.
+Push authorization holds a read lock and uses hash-indexed credential lookup
+plus an O(1) nested map lookup for the group key. With 10,000 groups, the
+authorization path does not scan the group table.
+
+Set `--auth.group-write-permissions=false` only for compatibility with an
+already protected network or an explicit migration window; in that mode the
+Pushgateway accepts anonymous write requests again.
 
 ## Admin API
 
@@ -459,12 +549,14 @@ The default port the Pushgateway is listening to is 9091. The path looks like:
  
 | HTTP_METHOD| API_VERSION |  HANDLER | DESCRIPTION |
 | :-------: |:-------------:| :-----:| :----- |
-| PUT     | v1 | wipe |  Safely deletes all metrics from the Pushgateway. |
+| PUT     | v1 | wipe |  Safely deletes all metrics from the Pushgateway. Requires an administrator credential when group authorization is enabled. |
+| GET/POST/PUT/DELETE | v1 | admin/accounts |  Manage accounts. See [Group-level write authorization](#group-level-write-authorization). |
+| GET/PUT/POST/DELETE | v1 | admin/group-owners |  Manage group ownership grants. See [Group-level write authorization](#group-level-write-authorization). |
 
 
 * For example to wipe all metrics from the Pushgateway:
 
-        curl -X PUT http://pushgateway.example.org:9091/api/v1/admin/wipe
+        curl -X PUT -H "Authorization: Bearer $ADMIN_TOKEN" http://pushgateway.example.org:9091/api/v1/admin/wipe
 
 ## Query API
 
